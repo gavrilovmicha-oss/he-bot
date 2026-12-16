@@ -6,6 +6,7 @@ import logging
 import html
 import json
 import urllib.request
+import urllib.parse
 import time
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
@@ -48,7 +49,7 @@ threading.Thread(target=self_ping, daemon=True).start()
 # Глобальная переменная для безопасной связи Flask с главным циклом бота
 main_loop = None
 
-# --- Эндпоинт для приема данных из Mini App с поддержкой CORS ---
+# --- Эндпоинт для приема и редактирования данных из Mini App с поддержкой CORS ---
 @app.route('/api/add_task', methods=['POST', 'OPTIONS'])
 def api_add_task():
     # Предварительный запрос браузера (Preflight)
@@ -60,11 +61,12 @@ def api_add_task():
         return response
 
     try:
-        data = request.json
-        subject = data.get("subject")
-        task_text = data.get("text")
-        date_str = data.get("date")
+        data = request.json or {}
+        subject = (data.get("subject") or "").strip()
+        task_text = (data.get("text") or "").strip()
+        date_str = (data.get("date") or "").strip()
         difficulty = data.get("difficulty", "Среднее")
+        edit_sent_msg_id = data.get("sent_msg_id")
 
         if not subject or not task_text or not date_str:
             res = jsonify({"ok": False, "error": "Не все поля заполнены"})
@@ -73,18 +75,48 @@ def api_add_task():
 
         formatted_text = format_homework_text(subject, task_text, date_str)
 
-        async def send_and_save():
-            sent = await bot.send_message(
-                chat_id=TARGET_CHAT_ID,
-                message_thread_id=TARGET_THREAD_ID,
-                text=formatted_text,
-                parse_mode=ParseMode.HTML
+        async def send_or_edit_and_save():
+            is_edit = bool(edit_sent_msg_id)
+            if is_edit:
+                msg_id_int = int(edit_sent_msg_id)
+                try:
+                    await bot.edit_message_text(
+                        chat_id=TARGET_CHAT_ID,
+                        message_id=msg_id_int,
+                        text=formatted_text,
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception:
+                    await bot.edit_message_caption(
+                        chat_id=TARGET_CHAT_ID,
+                        message_id=msg_id_int,
+                        caption=formatted_text,
+                        parse_mode=ParseMode.HTML
+                    )
+                sent_msg_id = msg_id_int
+                user_msg_id = msg_id_int
+            else:
+                sent = await bot.send_message(
+                    chat_id=TARGET_CHAT_ID,
+                    message_thread_id=TARGET_THREAD_ID,
+                    text=formatted_text,
+                    parse_mode=ParseMode.HTML
+                )
+                sent_msg_id = sent.message_id
+                user_msg_id = int(time.time() * 1000000)
+
+            await register_or_update_task(
+                subject=subject,
+                task=task_text,
+                deadline_str=date_str,
+                difficulty=difficulty,
+                user_msg_id=user_msg_id,
+                sent_msg_id=sent_msg_id,
+                force_new=not is_edit
             )
-            # Сохраняем в базу задач
-            await register_or_update_task(subject, task_text, date_str, difficulty, 0, sent.message_id)
 
         # Безопасно передаем задачу в главный поток бота через сохраненный loop
-        future = asyncio.run_coroutine_threadsafe(send_and_save(), main_loop)
+        future = asyncio.run_coroutine_threadsafe(send_or_edit_and_save(), main_loop)
         future.result(timeout=10)
 
         res = jsonify({"ok": True})
@@ -195,7 +227,15 @@ def format_homework_text(subject: str, task: str, deadline: str) -> str:
         f"<b>Срок сдачи:</b> <u>{html.escape(deadline)}</u>"
     )
 
-async def register_or_update_task(subject: str, task: str, deadline_str: str, difficulty: str, user_msg_id: int, sent_msg_id: int):
+async def register_or_update_task(
+    subject: str,
+    task: str,
+    deadline_str: str,
+    difficulty: str,
+    user_msg_id: int,
+    sent_msg_id: int,
+    force_new: bool = False
+):
     deadline_dt = parse_deadline_date(deadline_str)
     if deadline_dt:
         diff_lower = difficulty.lower()
@@ -208,7 +248,13 @@ async def register_or_update_task(subject: str, task: str, deadline_str: str, di
 
         reminder_dt = deadline_dt - timedelta(hours=offset_hours)
 
-        existing = next((t for t in tasks_db if t.get("user_msg_id") == user_msg_id), None)
+        existing = None
+        if not force_new:
+            existing = next(
+                (t for t in tasks_db if (sent_msg_id and t.get("sent_msg_id") == sent_msg_id) or (user_msg_id and t.get("user_msg_id") == user_msg_id)),
+                None
+            )
+
         if existing:
             existing["subject"] = subject
             existing["task"] = task
@@ -338,7 +384,7 @@ async def cmd_start(message: Message, command: CommandObject):
                     parse_mode=ParseMode.HTML
                 )
                 
-                await register_or_update_task(subject, task_text, date_str, difficulty, message.message_id, sent.message_id)
+                await register_or_update_task(subject, task_text, date_str, difficulty, message.message_id, sent.message_id, force_new=True)
 
                 await message.answer("✅ Задание успешно добавлено через Mini App и опубликовано в группу!")
             else:
@@ -375,7 +421,7 @@ async def handle_web_app_data(message: types.Message):
             parse_mode=ParseMode.HTML
         )
         
-        await register_or_update_task(subject, task_text, date_str, difficulty, message.message_id, sent.message_id)
+        await register_or_update_task(subject, task_text, date_str, difficulty, message.message_id, sent.message_id, force_new=True)
         await message.answer("✅ Успешно добавлено через Mini App!")
     except Exception as e:
         logging.error(f"КРИТИЧЕСКАЯ ОШИБКА WEB APP: {e}")
@@ -429,7 +475,7 @@ async def process_media_group(media_group_id: str):
         await first_msg_with_caption.answer("Сообщение опубликовано.")
 
         if len(parts) >= 3 and sent_msg_id:
-            await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", first_msg_with_caption.message_id, sent_msg_id)
+            await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", first_msg_with_caption.message_id, sent_msg_id, force_new=True)
     except Exception as e:
         await first_msg_with_caption.answer(f"Ошибка при публикации: {e}")
 
@@ -501,7 +547,7 @@ async def handle_private_message(message: Message):
             sent_msg_id = sent.message_id
 
         if len(parts) >= 3 and sent_msg_id:
-            await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", message.message_id, sent_msg_id)
+            await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", message.message_id, sent_msg_id, force_new=True)
 
         await message.answer("Сообщение опубликовано.")
     except Exception as e:
@@ -531,7 +577,7 @@ async def handle_edited_private_message(message: Message):
             else:
                 await bot.edit_message_text(chat_id=TARGET_CHAT_ID, message_id=sent_msg_id, text=formatted_text, parse_mode=ParseMode.HTML)
 
-        await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", message.message_id, sent_msg_id)
+        await register_or_update_task(parts[0], parts[1], parts[2], parts[3] if len(parts) >= 4 else "сложное", message.message_id, sent_msg_id, force_new=False)
         await message.answer("Задание успешно сохранено в базу!")
     except Exception as e:
         await message.answer(f"Ошибка при сохранении: {e}")
