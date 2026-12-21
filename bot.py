@@ -8,6 +8,8 @@ import json
 import urllib.request
 import urllib.parse
 import time
+import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 from aiogram import Bot, Dispatcher, F
@@ -24,6 +26,21 @@ app = Flask(__name__)
 @app.route('/')
 def home():
     return "Bot is alive!"
+    
+@app.after_request
+def add_cors_headers(response):
+    origin = request.headers.get("Origin")
+
+    if origin == "https://gavrilovmicha-oss.github.io":
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, X-Telegram-Init-Data"
+        )
+        response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        response.headers["Vary"] = "Origin"
+
+    return response
+
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
@@ -34,7 +51,7 @@ threading.Thread(target=run_flask, daemon=True).start()
 RENDER_URL = "https://he-bot.onrender.com"
 
 def self_ping():
-    """Каждые 10 минут стучится на Flask-сервер, предотвращая засыпание контейнера"""
+    """Периодически проверяет доступность Flask-сервера."""
     while True:
         time.sleep(600)
         try:
@@ -52,33 +69,74 @@ main_loop = None
 # --- Эндпоинт для приема и редактирования данных из Mini App с поддержкой CORS ---
 @app.route('/api/add_task', methods=['POST', 'OPTIONS'])
 def api_add_task():
-    # Предварительный запрос браузера (Preflight)
+
     if request.method == 'OPTIONS':
-        response = jsonify({'status': 'ok'})
-        response.headers.add('Access-Control-Allow-Origin', '*')
-        response.headers.add('Access-Control-Allow-Headers', 'Content-Type')
-        response.headers.add('Access-Control-Allow-Methods', 'POST')
-        return response
+        return jsonify({'status': 'ok'})
 
     try:
-        data = request.json or {}
-        subject = (data.get("subject") or "").strip()
-        task_text = (data.get("text") or "").strip()
-        date_str = (data.get("date") or "").strip()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "Ожидался JSON-объект"}), 400
+
+        init_data = request.headers.get(
+            "X-Telegram-Init-Data"
+        ) or data.get("initData")
+
+        user_id = validate_telegram_init_data(init_data)
+
+        if user_id is None:
+            return jsonify({
+                "ok": False,
+                "error": "Доступ запрещён. Авторизация не пройдена."
+            }), 403
+
+        subject_raw = data.get("subject", "")
+        task_raw = data.get("text", "")
+        date_raw = data.get("date", "")
         difficulty = data.get("difficulty", "Среднее")
         edit_sent_msg_id = data.get("sent_msg_id")
 
-        if not subject or not task_text or not date_str:
-            res = jsonify({"ok": False, "error": "Не все поля заполнены"})
-            res.headers.add('Access-Control-Allow-Origin', '*')
-            return res, 400
+        if not all(isinstance(value, str) for value in (subject_raw, task_raw, date_raw, difficulty)):
+            return jsonify({"ok": False, "error": "Некорректный формат полей"}), 400
 
-        formatted_text = format_homework_text(subject, task_text, date_str)
+        subject = subject_raw.strip()
+        task_text = task_raw.strip()
+        date_str = date_raw.strip()
+        difficulty = difficulty.strip()
+
+        if not subject or not task_text or not date_str:
+            return jsonify({"ok": False, "error": "Не все поля заполнены"}), 400
+        if len(subject) > 100 or len(task_text) > 3500 or len(date_str) > 50:
+            return jsonify({"ok": False, "error": "Слишком длинное значение поля"}), 400
+        if difficulty not in ("Лёгкое", "Легкое", "Среднее", "Сложное", "лёгкое", "легкое", "среднее", "сложное"):
+            return jsonify({"ok": False, "error": "Неизвестный уровень сложности"}), 400
+        if parse_deadline_date(date_str) is None:
+            return jsonify({"ok": False, "error": "Дата должна быть в формате ДД.ММ или ДД.ММ.ГГГГ"}), 400
+
+        if edit_sent_msg_id not in (None, "", 0, "0"):
+            try:
+                edit_sent_msg_id = int(edit_sent_msg_id)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "Некорректный ID сообщения"}), 400
+            if edit_sent_msg_id <= 0:
+                return jsonify({"ok": False, "error": "Некорректный ID сообщения"}), 400
+            # Редактировать можно только задание, уже находящееся в нашей базе.
+            if not any(t.get("sent_msg_id") == edit_sent_msg_id for t in tasks_db):
+                return jsonify({"ok": False, "error": "Задание для редактирования не найдено"}), 404
+        else:
+            edit_sent_msg_id = None
+
+        formatted_text = format_homework_text(
+            subject, task_text, date_str
+        )
 
         async def send_or_edit_and_save():
+
             is_edit = bool(edit_sent_msg_id)
+
             if is_edit:
                 msg_id_int = int(edit_sent_msg_id)
+
                 try:
                     await bot.edit_message_text(
                         chat_id=TARGET_CHAT_ID,
@@ -93,8 +151,10 @@ def api_add_task():
                         caption=formatted_text,
                         parse_mode=ParseMode.HTML
                     )
+
                 sent_msg_id = msg_id_int
                 user_msg_id = msg_id_int
+
             else:
                 sent = await bot.send_message(
                     chat_id=TARGET_CHAT_ID,
@@ -102,6 +162,7 @@ def api_add_task():
                     text=formatted_text,
                     parse_mode=ParseMode.HTML
                 )
+
                 sent_msg_id = sent.message_id
                 user_msg_id = int(time.time() * 1000000)
 
@@ -115,18 +176,29 @@ def api_add_task():
                 force_new=not is_edit
             )
 
-        # Безопасно передаем задачу в главный поток бота через сохраненный loop
-        future = asyncio.run_coroutine_threadsafe(send_or_edit_and_save(), main_loop)
-        future.result(timeout=10)
+        if main_loop is None or not main_loop.is_running():
+            return jsonify({
+                "ok": False,
+                "error": "Бот временно недоступен"
+            }), 503
 
-        res = jsonify({"ok": True})
-        res.headers.add('Access-Control-Allow-Origin', '*')
-        return res
+        future = asyncio.run_coroutine_threadsafe(
+            send_or_edit_and_save(),
+            main_loop
+        )
+
+        future.result(timeout=30)
+
+        return jsonify({"ok": True})
+
     except Exception as e:
         logging.error(f"Ошибка в API /api/add_task: {e}")
-        res = jsonify({"ok": False, "error": str(e)})
-        res.headers.add('Access-Control-Allow-Origin', '*')
-        return res, 500
+
+        return jsonify({
+            "ok": False,
+            "error": "Не удалось добавить задание"
+        }), 500
+        
 
 # --- Настройки бота ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
@@ -142,6 +214,65 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 tasks_db = []
+
+def validate_telegram_init_data(init_data: str):
+    """Проверяет подлинность Telegram Mini App и ID пользователя."""
+
+    if not init_data or not BOT_TOKEN:
+        return None
+
+    try:
+        data = dict(urllib.parse.parse_qsl(
+            init_data,
+            keep_blank_values=True
+        ))
+
+        received_hash = data.pop("hash", None)
+
+        if not received_hash:
+            return None
+
+        data_check_string = "\n".join(
+            f"{key}={value}"
+            for key, value in sorted(data.items())
+        )
+
+        secret_key = hmac.new(
+            b"WebAppData",
+            BOT_TOKEN.encode(),
+            hashlib.sha256
+        ).digest()
+
+        calculated_hash = hmac.new(
+            secret_key,
+            data_check_string.encode(),
+            hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(
+            calculated_hash,
+            received_hash
+        ):
+            return None
+
+        auth_date = int(data.get("auth_date", 0))
+        now = time.time()
+
+        # Не принимаем пустую, слишком старую или будущую дату авторизации.
+        if auth_date <= 0 or now - auth_date > 3600 or auth_date > now + 60:
+            return None
+
+        user = json.loads(data.get("user", "{}"))
+        user_id = user.get("id")
+
+        if user_id not in ALLOWED_USERS:
+            return None
+
+        return user_id
+
+    except Exception as e:
+        logging.warning(f"Ошибка проверки Mini App: {e}")
+        return None
 
 # --- Синхронизация и восстановление через Telegram ---
 
@@ -402,6 +533,12 @@ async def cmd_start(message: Message, command: CommandObject):
 @dp.message(lambda message: message.web_app_data is not None)
 async def handle_web_app_data(message: types.Message):
     try:
+        if (
+            not message.from_user
+            or message.from_user.id not in ALLOWED_USERS
+        ):
+            await message.answer("⛔ Доступ запрещён.")
+            return
         data = json.loads(message.web_app_data.data)
         subject = data.get("subject")
         task_text = data.get("text")
