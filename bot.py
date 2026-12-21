@@ -22,6 +22,12 @@ logging.basicConfig(level=logging.INFO)
 
 # --- Flask-заглушка и самопинг для Render ---
 app = Flask(__name__)
+# Ограничиваем размер HTTP-запроса: фотография до 10 МБ плюс multipart-заголовки.
+app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"ok": False, "error": "Файл слишком большой. Максимальный размер фотографии — 10 МБ."}), 413
 
 @app.route('/')
 def home():
@@ -69,25 +75,27 @@ main_loop = None
 # --- Эндпоинт для приема и редактирования данных из Mini App с поддержкой CORS ---
 @app.route('/api/add_task', methods=['POST', 'OPTIONS'])
 def api_add_task():
-
     if request.method == 'OPTIONS':
         return jsonify({'status': 'ok'})
 
     try:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({"ok": False, "error": "Ожидался JSON-объект"}), 400
-
-        init_data = request.headers.get(
-            "X-Telegram-Init-Data"
-        ) or data.get("initData")
+        # Поддерживаем и старый JSON, и новый multipart/form-data с фотографией.
+        if request.is_json:
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({"ok": False, "error": "Ожидался JSON-объект"}), 400
+            photo = None
+            init_data = request.headers.get("X-Telegram-Init-Data") or data.get("initData")
+        else:
+            data = request.form
+            photo = request.files.get("photo")
+            init_data = request.headers.get("X-Telegram-Init-Data")
 
         user_id = validate_telegram_init_data(init_data)
-
         if user_id is None:
             return jsonify({
                 "ok": False,
-                "error": "Доступ запрещён. Авторизация не пройдена."
+                "error": "Доступ запрещён. Авторизация не пройдена. Откройте форму через Telegram."
             }), 403
 
         subject_raw = data.get("subject", "")
@@ -113,6 +121,28 @@ def api_add_task():
         if parse_deadline_date(date_str) is None:
             return jsonify({"ok": False, "error": "Дата должна быть в формате ДД.ММ или ДД.ММ.ГГГГ"}), 400
 
+        photo_bytes = None
+        photo_filename = None
+        if photo and photo.filename:
+            allowed_mimes = {
+                "image/jpeg": ("jpg", lambda b: b.startswith(b"\xff\xd8\xff")),
+                "image/png": ("png", lambda b: b.startswith(b"\x89PNG\r\n\x1a\n")),
+                "image/webp": ("webp", lambda b: len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP"),
+            }
+            mime_info = allowed_mimes.get(photo.mimetype)
+            if mime_info is None:
+                return jsonify({"ok": False, "error": "Поддерживаются только фотографии JPG, PNG и WebP."}), 400
+
+            photo_bytes = photo.read(10 * 1024 * 1024 + 1)
+            if not photo_bytes:
+                return jsonify({"ok": False, "error": "Выбранный файл пустой."}), 400
+            if len(photo_bytes) > 10 * 1024 * 1024:
+                return jsonify({"ok": False, "error": "Размер фотографии не должен превышать 10 МБ."}), 400
+            extension, signature_check = mime_info
+            if not signature_check(photo_bytes):
+                return jsonify({"ok": False, "error": "Содержимое файла не похоже на выбранный формат изображения."}), 400
+            photo_filename = f"homework_photo.{extension}"
+
         if edit_sent_msg_id not in (None, "", 0, "0"):
             try:
                 edit_sent_msg_id = int(edit_sent_msg_id)
@@ -120,48 +150,67 @@ def api_add_task():
                 return jsonify({"ok": False, "error": "Некорректный ID сообщения"}), 400
             if edit_sent_msg_id <= 0:
                 return jsonify({"ok": False, "error": "Некорректный ID сообщения"}), 400
-            # Редактировать можно только задание, уже находящееся в нашей базе.
             if not any(t.get("sent_msg_id") == edit_sent_msg_id for t in tasks_db):
                 return jsonify({"ok": False, "error": "Задание для редактирования не найдено"}), 404
         else:
             edit_sent_msg_id = None
 
-        formatted_text = format_homework_text(
-            subject, task_text, date_str
-        )
+        formatted_text = format_homework_text(subject, task_text, date_str)
+        if photo_bytes and len(formatted_text) > 1024:
+            return jsonify({"ok": False, "error": "Для задания с фотографией подпись Telegram должна быть не длиннее 1024 символов. Сократите описание."}), 400
 
         async def send_or_edit_and_save():
-
             is_edit = bool(edit_sent_msg_id)
 
             if is_edit:
                 msg_id_int = int(edit_sent_msg_id)
-
-                try:
-                    await bot.edit_message_text(
-                        chat_id=TARGET_CHAT_ID,
-                        message_id=msg_id_int,
-                        text=formatted_text,
-                        parse_mode=ParseMode.HTML
-                    )
-                except Exception:
-                    await bot.edit_message_caption(
-                        chat_id=TARGET_CHAT_ID,
-                        message_id=msg_id_int,
+                if photo_bytes:
+                    # Telegram не позволяет превратить обычное текстовое сообщение в фото.
+                    # Для редактирования фото используем edit_message_media.
+                    media = InputMediaPhoto(
+                        media=BufferedInputFile(photo_bytes, filename=photo_filename),
                         caption=formatted_text,
                         parse_mode=ParseMode.HTML
                     )
+                    await bot.edit_message_media(
+                        chat_id=TARGET_CHAT_ID,
+                        message_id=msg_id_int,
+                        media=media
+                    )
+                else:
+                    try:
+                        await bot.edit_message_text(
+                            chat_id=TARGET_CHAT_ID,
+                            message_id=msg_id_int,
+                            text=formatted_text,
+                            parse_mode=ParseMode.HTML
+                        )
+                    except Exception:
+                        await bot.edit_message_caption(
+                            chat_id=TARGET_CHAT_ID,
+                            message_id=msg_id_int,
+                            caption=formatted_text,
+                            parse_mode=ParseMode.HTML
+                        )
 
                 sent_msg_id = msg_id_int
                 user_msg_id = msg_id_int
-
             else:
-                sent = await bot.send_message(
-                    chat_id=TARGET_CHAT_ID,
-                    message_thread_id=TARGET_THREAD_ID,
-                    text=formatted_text,
-                    parse_mode=ParseMode.HTML
-                )
+                if photo_bytes:
+                    sent = await bot.send_photo(
+                        chat_id=TARGET_CHAT_ID,
+                        message_thread_id=TARGET_THREAD_ID,
+                        photo=BufferedInputFile(photo_bytes, filename=photo_filename),
+                        caption=formatted_text,
+                        parse_mode=ParseMode.HTML
+                    )
+                else:
+                    sent = await bot.send_message(
+                        chat_id=TARGET_CHAT_ID,
+                        message_thread_id=TARGET_THREAD_ID,
+                        text=formatted_text,
+                        parse_mode=ParseMode.HTML
+                    )
 
                 sent_msg_id = sent.message_id
                 user_msg_id = int(time.time() * 1000000)
@@ -177,28 +226,16 @@ def api_add_task():
             )
 
         if main_loop is None or not main_loop.is_running():
-            return jsonify({
-                "ok": False,
-                "error": "Бот временно недоступен"
-            }), 503
+            return jsonify({"ok": False, "error": "Бот временно недоступен"}), 503
 
-        future = asyncio.run_coroutine_threadsafe(
-            send_or_edit_and_save(),
-            main_loop
-        )
-
+        future = asyncio.run_coroutine_threadsafe(send_or_edit_and_save(), main_loop)
         future.result(timeout=30)
-
         return jsonify({"ok": True})
 
     except Exception as e:
-        logging.error(f"Ошибка в API /api/add_task: {e}")
+        logging.exception("Ошибка в API /api/add_task")
+        return jsonify({"ok": False, "error": "Не удалось добавить задание. Проверьте файл и попробуйте ещё раз."}), 500
 
-        return jsonify({
-            "ok": False,
-            "error": "Не удалось добавить задание"
-        }), 500
-        
 
 # --- Настройки бота ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
