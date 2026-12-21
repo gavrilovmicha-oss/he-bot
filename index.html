@@ -14,89 +14,50 @@
             --button-text-color: var(--tg-theme-button-text-color, #ffffff);
             --secondary-bg-color: var(--tg-theme-secondary-bg-color, #f1f1f1);
         }
-
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            background-color: var(--bg-color);
-            color: var(--text-color);
-            margin: 0;
-            padding: 16px;
+            background-color: var(--bg-color); color: var(--text-color);
+            margin: 0; padding: 16px;
         }
-
-        h2 {
-            font-size: 20px;
-            margin-bottom: 16px;
-            text-align: center;
-        }
-
-        .form-group {
-            margin-bottom: 14px;
-        }
-
-        label {
-            display: block;
-            font-size: 13px;
-            color: var(--hint-color);
-            margin-bottom: 6px;
-        }
-
+        h2 { font-size: 20px; margin-bottom: 16px; text-align: center; }
+        .form-group { margin-bottom: 14px; }
+        label { display: block; font-size: 13px; color: var(--hint-color); margin-bottom: 6px; }
         select, input, textarea {
-            width: 100%;
-            padding: 10px 12px;
-            border: 1px solid var(--hint-color);
-            border-radius: 8px;
-            background-color: var(--secondary-bg-color);
-            color: var(--text-color);
-            font-size: 15px;
-            box-sizing: border-box;
-            outline: none;
+            width: 100%; padding: 10px 12px; border: 1px solid var(--hint-color);
+            border-radius: 8px; background-color: var(--secondary-bg-color);
+            color: var(--text-color); font-size: 15px; box-sizing: border-box; outline: none;
         }
-
-        textarea {
-            resize: vertical;
-            min-height: 80px;
-        }
-
-        .radio-group {
-            display: flex;
-            gap: 8px;
-        }
-
+        textarea { resize: vertical; min-height: 80px; }
+        .radio-group { display: flex; gap: 8px; }
         .radio-btn {
-            flex: 1;
-            padding: 10px;
-            text-align: center;
-            border: 1px solid var(--hint-color);
-            border-radius: 8px;
-            background-color: var(--secondary-bg-color);
-            cursor: pointer;
-            font-size: 14px;
-            user-select: none;
-            transition: all 0.2s;
+            flex: 1; padding: 10px; text-align: center; border: 1px solid var(--hint-color);
+            border-radius: 8px; background-color: var(--secondary-bg-color); cursor: pointer;
+            font-size: 14px; user-select: none; transition: all 0.2s;
         }
-
-        .radio-btn.active {
-            background-color: var(--button-color);
-            color: var(--button-text-color);
-            border-color: var(--button-color);
+        .radio-btn.active { background-color: var(--button-color); color: var(--button-text-color); border-color: var(--button-color); }
+        .photo-input { display: none; }
+        .photo-button {
+            display: block; width: 100%; padding: 12px; text-align: center;
+            border: 1px dashed var(--hint-color); border-radius: 8px;
+            background-color: var(--secondary-bg-color); color: var(--text-color);
+            font-size: 14px; cursor: pointer; box-sizing: border-box;
         }
-
+        .photo-preview { display: none; margin-top: 10px; text-align: center; }
+        .photo-preview img { max-width: 100%; max-height: 220px; border-radius: 8px; object-fit: contain; }
+        .photo-info { color: var(--hint-color); font-size: 12px; margin-top: 6px; }
+        .remove-photo {
+            display: block; margin: 8px auto 0; padding: 7px 12px; border: none;
+            border-radius: 6px; background: #d9534f; color: white; cursor: pointer; font-size: 13px;
+        }
         button.submit-btn {
-            width: 100%;
-            background-color: var(--button-color);
-            color: var(--button-text-color);
-            border: none;
-            border-radius: 8px;
-            padding: 14px;
-            font-size: 16px;
-            font-weight: 600;
-            cursor: pointer;
-            margin-top: 10px;
+            width: 100%; background-color: var(--button-color); color: var(--button-text-color);
+            border: none; border-radius: 8px; padding: 14px; font-size: 16px;
+            font-weight: 600; cursor: pointer; margin-top: 10px;
         }
+        button.submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
     </style>
 </head>
 <body>
-
     <h2>Новое задание</h2>
 
     <div class="form-group">
@@ -134,13 +95,34 @@
         </div>
     </div>
 
+    <div class="form-group">
+        <label for="taskPhoto">Фотография задания (необязательно, до 20 МБ)</label>
+        <label class="photo-button" for="taskPhoto">📷 Выбрать фотографию</label>
+        <input type="file" id="taskPhoto" class="photo-input" accept="image/jpeg,image/png,image/webp">
+        <div class="photo-preview" id="photoPreview">
+            <img id="previewImage" alt="Предпросмотр фотографии">
+            <div class="photo-info" id="photoInfo"></div>
+            <button type="button" class="remove-photo" id="removePhoto">Удалить фотографию</button>
+        </div>
+    </div>
+
     <button class="submit-btn" id="submitBtn">Добавить задание</button>
 
     <script>
         const tg = window.Telegram.WebApp;
         tg.expand();
 
+        const MAX_ORIGINAL_SIZE = 20 * 1024 * 1024;
+        const MAX_COMPRESSED_SIZE = 9 * 1024 * 1024; // запас относительно лимита Telegram 10 МБ
         let selectedDifficulty = 'Среднее';
+        let selectedPhoto = null;
+        let previewUrl = null;
+
+        const photoInput = document.getElementById('taskPhoto');
+        const photoPreview = document.getElementById('photoPreview');
+        const previewImage = document.getElementById('previewImage');
+        const photoInfo = document.getElementById('photoInfo');
+        const submitBtn = document.getElementById('submitBtn');
 
         document.querySelectorAll('.radio-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -150,44 +132,140 @@
             });
         });
 
-        document.getElementById('submitBtn').addEventListener('click', async () => {
+        function formatBytes(bytes) {
+            return (bytes / (1024 * 1024)).toFixed(2) + ' МБ';
+        }
+
+        function loadImage(file) {
+            return new Promise((resolve, reject) => {
+                const url = URL.createObjectURL(file);
+                const img = new Image();
+                img.onload = () => {
+                    URL.revokeObjectURL(url);
+                    resolve(img);
+                };
+                img.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    reject(new Error('Не удалось открыть эту фотографию. Выберите JPEG, PNG или WebP.'));
+                };
+                img.src = url;
+            });
+        }
+
+        function canvasToBlob(canvas, quality) {
+            return new Promise((resolve, reject) => {
+                canvas.toBlob(blob => {
+                    if (blob) resolve(blob);
+                    else reject(new Error('Браузер не смог обработать фотографию.'));
+                }, 'image/jpeg', quality);
+            });
+        }
+
+        async function compressPhoto(file) {
+            const img = await loadImage(file);
+            const maxSide = 2500;
+            let scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            if (!context) throw new Error('Не удалось подготовить фотографию.');
+
+            let blob = null;
+            // Сначала качество 90%, затем постепенно уменьшаем его.
+            for (let attempt = 0; attempt < 8; attempt++) {
+                const width = Math.max(1, Math.round(img.naturalWidth * scale));
+                const height = Math.max(1, Math.round(img.naturalHeight * scale));
+                canvas.width = width;
+                canvas.height = height;
+                context.fillStyle = '#ffffff';
+                context.fillRect(0, 0, width, height);
+                context.drawImage(img, 0, 0, width, height);
+
+                const quality = Math.max(0.58, 0.90 - attempt * 0.045);
+                blob = await canvasToBlob(canvas, quality);
+                if (blob.size <= MAX_COMPRESSED_SIZE) break;
+
+                if (attempt >= 3) scale *= 0.88;
+            }
+
+            if (!blob || blob.size > MAX_COMPRESSED_SIZE) {
+                throw new Error('Не удалось уменьшить фотографию до нужного размера. Попробуйте выбрать снимок поменьше.');
+            }
+
+            return new File([blob], 'task-photo.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+        }
+
+        photoInput.addEventListener('change', async () => {
+            const file = photoInput.files[0];
+            if (!file) return;
+
+            if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+                alert('Можно загрузить только JPG, PNG или WebP.');
+                photoInput.value = '';
+                selectedPhoto = null;
+                return;
+            }
+            if (file.size > MAX_ORIGINAL_SIZE) {
+                alert('Исходная фотография должна быть не больше 20 МБ.');
+                photoInput.value = '';
+                selectedPhoto = null;
+                return;
+            }
+
+            photoInfo.textContent = 'Подготавливаем фотографию…';
+            photoPreview.style.display = 'block';
+            try {
+                selectedPhoto = await compressPhoto(file);
+                if (previewUrl) URL.revokeObjectURL(previewUrl);
+                previewUrl = URL.createObjectURL(selectedPhoto);
+                previewImage.src = previewUrl;
+                photoInfo.textContent = `Исходный размер: ${formatBytes(file.size)} · После сжатия: ${formatBytes(selectedPhoto.size)}`;
+            } catch (error) {
+                selectedPhoto = null;
+                photoInput.value = '';
+                photoPreview.style.display = 'none';
+                alert('❌ ' + error.message);
+            }
+        });
+
+        document.getElementById('removePhoto').addEventListener('click', () => {
+            selectedPhoto = null;
+            photoInput.value = '';
+            photoPreview.style.display = 'none';
+            previewImage.removeAttribute('src');
+            photoInfo.textContent = '';
+            if (previewUrl) {
+                URL.revokeObjectURL(previewUrl);
+                previewUrl = null;
+            }
+        });
+
+        submitBtn.addEventListener('click', async () => {
             const subject = document.getElementById('subject').value;
             const taskText = document.getElementById('taskText').value.trim();
             const taskDate = document.getElementById('taskDate').value;
 
-            if (!subject) {
-                alert('Пожалуйста, выберите предмет!');
-                return;
-            }
-            if (!taskText) {
-                alert('Пожалуйста, введите текст задания!');
-                return;
-            }
-            if (!taskDate) {
-                alert('Пожалуйста, выберите дату сдачи!');
-                return;
-            }
+            if (!subject) return alert('Пожалуйста, выберите предмет!');
+            if (!taskText) return alert('Пожалуйста, введите текст задания!');
+            if (!taskDate) return alert('Пожалуйста, выберите дату сдачи!');
+            if (!tg.initData) return alert('Откройте приложение через Telegram, чтобы отправить задание.');
 
             const [year, month, day] = taskDate.split('-');
-            const formattedDate = `${day}.${month}.${year}`;
+            const formData = new FormData();
+            formData.append('subject', subject);
+            formData.append('text', taskText);
+            formData.append('date', `${day}.${month}.${year}`);
+            formData.append('difficulty', selectedDifficulty);
+            if (selectedPhoto) formData.append('photo', selectedPhoto, 'task-photo.jpg');
 
-            const payload = {
-                subject: subject,
-                text: taskText,
-                date: formattedDate,
-                difficulty: selectedDifficulty
-            };
-
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Отправка…';
             try {
-                // Стучимся на свой же Flask-сервер на Render
                 const response = await fetch('https://he-bot.onrender.com/api/add_task', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                    headers: { 'X-Telegram-Init-Data': tg.initData },
+                    body: formData
                 });
-
                 const result = await response.json();
-                
                 if (result.ok) {
                     alert('✅ Задание успешно добавлено в группу!');
                     tg.close();
@@ -196,6 +274,9 @@
                 }
             } catch (err) {
                 alert('❌ Ошибка сети: ' + err.message);
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Добавить задание';
             }
         });
     </script>
