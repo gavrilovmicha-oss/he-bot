@@ -22,12 +22,13 @@ logging.basicConfig(level=logging.INFO)
 
 # --- Flask-заглушка и самопинг для Render ---
 app = Flask(__name__)
-# Ограничиваем размер HTTP-запроса: фотография до 10 МБ плюс multipart-заголовки.
+# Принимаем уже сжатую в Mini App фотографию до 10 МБ плюс multipart-заголовки.
+# Исходный файл до 20 МБ сжимается в браузере до отправки на сервер.
 app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
 
 @app.errorhandler(413)
 def request_too_large(_error):
-    return jsonify({"ok": False, "error": "Файл слишком большой. Максимальный размер фотографии — 10 МБ."}), 413
+    return jsonify({"ok": False, "error": "Не удалось принять файл: после сжатия фотография должна быть меньше 10 МБ."}), 413
 
 @app.route('/')
 def home():
@@ -42,7 +43,7 @@ def add_cors_headers(response):
         response.headers["Access-Control-Allow-Headers"] = (
             "Content-Type, X-Telegram-Init-Data"
         )
-        response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Vary"] = "Origin"
 
     return response
@@ -71,6 +72,48 @@ threading.Thread(target=self_ping, daemon=True).start()
 
 # Глобальная переменная для безопасной связи Flask с главным циклом бота
 main_loop = None
+
+# --- Получение списка заданий для Mini App (только администратор) ---
+@app.route('/api/tasks', methods=['GET', 'OPTIONS'])
+def api_get_tasks():
+    if request.method == 'OPTIONS':
+        return jsonify({'status': 'ok'})
+
+    user_id = validate_telegram_init_data(
+        request.headers.get("X-Telegram-Init-Data", "")
+    )
+    if user_id is None:
+        return jsonify({"ok": False, "error": "Доступ запрещён. Откройте приложение через Telegram."}), 403
+
+    try:
+        result = []
+        for task in tasks_db:
+            deadline_dt = task.get("deadline_dt")
+            if isinstance(deadline_dt, datetime):
+                deadline_iso = deadline_dt.date().isoformat()
+            elif isinstance(deadline_dt, str):
+                try:
+                    deadline_iso = datetime.fromisoformat(deadline_dt).date().isoformat()
+                except ValueError:
+                    deadline_iso = ""
+            else:
+                deadline_iso = ""
+
+            result.append({
+                "sent_msg_id": task.get("sent_msg_id"),
+                "subject": task.get("subject", ""),
+                "task": task.get("task", ""),
+                "deadline_str": task.get("deadline_str", ""),
+                "deadline": deadline_iso,
+                "difficulty": task.get("difficulty", "Среднее")
+            })
+
+        result.sort(key=lambda item: item.get("deadline") or "9999-12-31")
+        return jsonify({"ok": True, "tasks": result})
+    except Exception:
+        logging.exception("Ошибка получения списка заданий для Mini App")
+        return jsonify({"ok": False, "error": "Не удалось загрузить список заданий."}), 500
+
 
 # --- Эндпоинт для приема и редактирования данных из Mini App с поддержкой CORS ---
 @app.route('/api/add_task', methods=['POST', 'OPTIONS'])
@@ -165,18 +208,36 @@ def api_add_task():
             if is_edit:
                 msg_id_int = int(edit_sent_msg_id)
                 if photo_bytes:
-                    # Telegram не позволяет превратить обычное текстовое сообщение в фото.
-                    # Для редактирования фото используем edit_message_media.
                     media = InputMediaPhoto(
                         media=BufferedInputFile(photo_bytes, filename=photo_filename),
                         caption=formatted_text,
                         parse_mode=ParseMode.HTML
                     )
-                    await bot.edit_message_media(
-                        chat_id=TARGET_CHAT_ID,
-                        message_id=msg_id_int,
-                        media=media
-                    )
+                    try:
+                        await bot.edit_message_media(
+                            chat_id=TARGET_CHAT_ID,
+                            message_id=msg_id_int,
+                            media=media
+                        )
+                        sent_msg_id = msg_id_int
+                    except Exception:
+                        # Если исходное сообщение было текстовым, Telegram не может
+                        # превратить его в фото. Публикуем фото, затем удаляем старое.
+                        sent = await bot.send_photo(
+                            chat_id=TARGET_CHAT_ID,
+                            message_thread_id=TARGET_THREAD_ID,
+                            photo=BufferedInputFile(photo_bytes, filename=photo_filename),
+                            caption=formatted_text,
+                            parse_mode=ParseMode.HTML
+                        )
+                        try:
+                            await bot.delete_message(
+                                chat_id=TARGET_CHAT_ID,
+                                message_id=msg_id_int
+                            )
+                        except Exception:
+                            logging.warning("Новое фото опубликовано, но старое сообщение удалить не удалось.")
+                        sent_msg_id = sent.message_id
                 else:
                     try:
                         await bot.edit_message_text(
@@ -186,15 +247,16 @@ def api_add_task():
                             parse_mode=ParseMode.HTML
                         )
                     except Exception:
+                        # Если это фото, меняем только подпись; фото сохраняется.
                         await bot.edit_message_caption(
                             chat_id=TARGET_CHAT_ID,
                             message_id=msg_id_int,
                             caption=formatted_text,
                             parse_mode=ParseMode.HTML
                         )
+                    sent_msg_id = msg_id_int
 
-                sent_msg_id = msg_id_int
-                user_msg_id = msg_id_int
+                user_msg_id = sent_msg_id
             else:
                 if photo_bytes:
                     sent = await bot.send_photo(
@@ -214,6 +276,14 @@ def api_add_task():
 
                 sent_msg_id = sent.message_id
                 user_msg_id = int(time.time() * 1000000)
+
+            if is_edit and sent_msg_id != edit_sent_msg_id:
+                # При замене текстового сообщения фотографией Telegram выдаёт новый ID.
+                # Обновляем ID существующей записи, чтобы не создавать дубликат.
+                for stored_task in tasks_db:
+                    if stored_task.get("sent_msg_id") == edit_sent_msg_id:
+                        stored_task["sent_msg_id"] = sent_msg_id
+                        break
 
             await register_or_update_task(
                 subject=subject,
@@ -429,6 +499,7 @@ async def register_or_update_task(
             existing["deadline_str"] = deadline_str
             existing["deadline_dt"] = deadline_dt
             existing["reminder_dt"] = reminder_dt
+            existing["difficulty"] = difficulty
             existing["reminded"] = False
             if sent_msg_id:
                 existing["sent_msg_id"] = sent_msg_id
@@ -441,6 +512,7 @@ async def register_or_update_task(
                 "deadline_str": deadline_str,
                 "deadline_dt": deadline_dt,
                 "reminder_dt": reminder_dt,
+                "difficulty": difficulty,
                 "reminded": False
             })
         await save_tasks()
