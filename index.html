@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Добавление задания</title>
+    <title>Домашние задания</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <style>
         :root {
@@ -58,7 +58,13 @@
     </style>
 </head>
 <body>
-    <h2>Новое задание</h2>
+    <h2 id="formTitle">Новое задание</h2>
+
+    <button type="button" class="submit-btn" id="showTasksBtn" style="background:var(--secondary-bg-color);color:var(--text-color);border:1px solid var(--hint-color);margin:0 0 16px">✏️ Редактировать существующее задание</button>
+    <div id="tasksPanel" style="display:none;margin-bottom:18px">
+        <div id="tasksList"></div>
+        <button type="button" id="hideTasksBtn" class="submit-btn" style="background:var(--secondary-bg-color);color:var(--text-color);border:1px solid var(--hint-color)">Скрыть список</button>
+    </div>
 
     <div class="form-group">
         <label for="subject">Предмет</label>
@@ -106,6 +112,7 @@
         </div>
     </div>
 
+    <button type="button" id="cancelEditBtn" class="submit-btn" style="display:none;background:var(--secondary-bg-color);color:var(--text-color);border:1px solid var(--hint-color)">Отменить редактирование</button>
     <button class="submit-btn" id="submitBtn">Добавить задание</button>
 
     <script>
@@ -117,12 +124,17 @@
         let selectedDifficulty = 'Среднее';
         let selectedPhoto = null;
         let previewUrl = null;
+        let editingSentMsgId = null;
 
         const photoInput = document.getElementById('taskPhoto');
         const photoPreview = document.getElementById('photoPreview');
         const previewImage = document.getElementById('previewImage');
         const photoInfo = document.getElementById('photoInfo');
         const submitBtn = document.getElementById('submitBtn');
+        const tasksPanel = document.getElementById('tasksPanel');
+        const tasksList = document.getElementById('tasksList');
+        const formTitle = document.getElementById('formTitle');
+        const cancelEditBtn = document.getElementById('cancelEditBtn');
 
         document.querySelectorAll('.radio-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -227,7 +239,16 @@
             }
         });
 
-        document.getElementById('removePhoto').addEventListener('click', () => {
+        document.getElementById('removePhoto').addEventListener('click', clearSelectedPhoto);
+
+        function setDifficulty(value) {
+            selectedDifficulty = value || 'Среднее';
+            document.querySelectorAll('.radio-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.getAttribute('data-value') === selectedDifficulty);
+            });
+        }
+
+        function clearSelectedPhoto() {
             selectedPhoto = null;
             photoInput.value = '';
             photoPreview.style.display = 'none';
@@ -237,7 +258,78 @@
                 URL.revokeObjectURL(previewUrl);
                 previewUrl = null;
             }
+        }
+
+        function resetEditMode() {
+            editingSentMsgId = null;
+            document.getElementById('subject').value = '';
+            document.getElementById('taskText').value = '';
+            document.getElementById('taskDate').value = '';
+            setDifficulty('Среднее');
+            clearSelectedPhoto();
+            formTitle.textContent = 'Новое задание';
+            submitBtn.textContent = 'Добавить задание';
+            cancelEditBtn.style.display = 'none';
+        }
+
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[ch]));
+        }
+
+        async function loadTasks() {
+            if (!tg.initData) throw new Error('Откройте приложение через Telegram.');
+            tasksList.textContent = 'Загружаем задания…';
+            tasksPanel.style.display = 'block';
+            const response = await fetch('https://he-bot.onrender.com/api/tasks', {
+                method: 'GET',
+                headers: { 'X-Telegram-Init-Data': tg.initData }
+            });
+            const result = await response.json();
+            if (!response.ok || !result.ok) throw new Error(result.error || 'Не удалось загрузить задания.');
+
+            if (!result.tasks.length) {
+                tasksList.innerHTML = '<p style="color:var(--hint-color);text-align:center">Заданий пока нет.</p>';
+                return;
+            }
+
+            tasksList.innerHTML = result.tasks.map(task => `
+                <div style="background:var(--secondary-bg-color);border:1px solid var(--hint-color);border-radius:10px;padding:12px;margin:10px 0">
+                    <div style="font-weight:600;margin-bottom:6px">${escapeHtml(task.subject)}</div>
+                    <div style="font-size:14px;white-space:pre-wrap;margin-bottom:8px">${escapeHtml(task.task)}</div>
+                    <div style="font-size:12px;color:var(--hint-color);margin-bottom:10px">Срок: ${escapeHtml(task.deadline_str)} · ${escapeHtml(task.difficulty || 'Среднее')}</div>
+                    <button type="button" class="submit-btn edit-task-btn" data-id="${Number(task.sent_msg_id)}" style="margin:0;padding:10px">Изменить</button>
+                </div>
+            `).join('');
+
+            tasksList.querySelectorAll('.edit-task-btn').forEach(button => {
+                button.addEventListener('click', () => {
+                    const task = result.tasks.find(item => Number(item.sent_msg_id) === Number(button.dataset.id));
+                    if (!task) return;
+                    editingSentMsgId = Number(task.sent_msg_id);
+                    document.getElementById('subject').value = task.subject;
+                    document.getElementById('taskText').value = task.task;
+                    document.getElementById('taskDate').value = task.deadline || '';
+                    setDifficulty(task.difficulty || 'Среднее');
+                    clearSelectedPhoto();
+                    formTitle.textContent = 'Редактирование задания';
+                    submitBtn.textContent = 'Сохранить изменения';
+                    cancelEditBtn.style.display = 'block';
+                    tasksPanel.style.display = 'none';
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                });
+            });
+        }
+
+        document.getElementById('showTasksBtn').addEventListener('click', async () => {
+            try { await loadTasks(); }
+            catch (error) { alert('❌ ' + error.message); }
         });
+        document.getElementById('hideTasksBtn').addEventListener('click', () => {
+            tasksPanel.style.display = 'none';
+        });
+        cancelEditBtn.addEventListener('click', resetEditMode);
 
         submitBtn.addEventListener('click', async () => {
             const subject = document.getElementById('subject').value;
@@ -255,6 +347,7 @@
             formData.append('text', taskText);
             formData.append('date', `${day}.${month}.${year}`);
             formData.append('difficulty', selectedDifficulty);
+            if (editingSentMsgId) formData.append('sent_msg_id', String(editingSentMsgId));
             if (selectedPhoto) formData.append('photo', selectedPhoto, 'task-photo.jpg');
 
             submitBtn.disabled = true;
@@ -267,8 +360,9 @@
                 });
                 const result = await response.json();
                 if (result.ok) {
-                    alert('✅ Задание успешно добавлено в группу!');
-                    tg.close();
+                    alert(editingSentMsgId ? '✅ Задание успешно обновлено в Telegram!' : '✅ Задание успешно добавлено в группу!');
+                    resetEditMode();
+                    tasksPanel.style.display = 'none';
                 } else {
                     alert('❌ Ошибка: ' + (result.error || 'Неизвестная ошибка'));
                 }
