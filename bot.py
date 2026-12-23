@@ -10,11 +10,12 @@ import urllib.parse
 import time
 import hashlib
 import hmac
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
+from html.parser import HTMLParser
 from flask import Flask, request, jsonify
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message, InputMediaPhoto, InputMediaDocument, BotCommand, BufferedInputFile
+from aiogram.types import Message, InputMediaPhoto, InputMediaDocument, BotCommand, BufferedInputFile, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram import types
 
@@ -322,6 +323,119 @@ dp = Dispatcher()
 
 tasks_db = []
 
+# Список предметов Mini App загружается с опубликованной страницы GitHub Pages.
+# Это позволяет менять предметы в HTML при смене семестра без правки Python-кода.
+MINI_APP_URL = "https://gavrilovmicha-oss.github.io/he-bot/"
+_subjects_cache = []
+_subjects_cache_at = 0
+_subject_callback_map = {}  # ключ: (telegram_user_id, индекс предмета)
+
+MENU_WEEK = "📅 Что задано на этой неделе?"
+MENU_SUBJECT = "📚 Задания по предмету"
+MENU_PRIORITY = "⏰ Что нужно сдать в первую очередь?"
+
+
+def main_menu_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=MENU_WEEK)],
+            [KeyboardButton(text=MENU_SUBJECT)],
+            [KeyboardButton(text=MENU_PRIORITY)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выберите, что вас интересует"
+    )
+
+
+class SubjectOptionsParser(HTMLParser):
+    """Извлекает option из select#subject на странице Mini App."""
+    def __init__(self):
+        super().__init__()
+        self.in_subject_select = False
+        self.in_option = False
+        self.option_disabled = False
+        self.current_text = []
+        self.subjects = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag.lower() == "select" and attrs.get("id") == "subject":
+            self.in_subject_select = True
+        elif self.in_subject_select and tag.lower() == "option":
+            self.in_option = True
+            self.option_disabled = "disabled" in attrs
+            self.current_text = []
+
+    def handle_data(self, data):
+        if self.in_subject_select and self.in_option:
+            self.current_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "option" and self.in_option:
+            value = " ".join("".join(self.current_text).split()).strip()
+            if value and not self.option_disabled:
+                self.subjects.append(value)
+            self.in_option = False
+        elif tag.lower() == "select" and self.in_subject_select:
+            self.in_subject_select = False
+
+
+def fetch_subjects_from_mini_app():
+    """Возвращает актуальные названия предметов из HTML Mini App (с кэшем 10 минут)."""
+    global _subjects_cache, _subjects_cache_at
+    now = time.time()
+    if _subjects_cache and now - _subjects_cache_at < 600:
+        return list(_subjects_cache)
+
+    try:
+        req = urllib.request.Request(
+            MINI_APP_URL,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; HomeworkBot/1.0)"}
+        )
+        with urllib.request.urlopen(req, timeout=8) as response:
+            page = response.read().decode("utf-8", errors="replace")
+        parser = SubjectOptionsParser()
+        parser.feed(page)
+        subjects = list(dict.fromkeys(parser.subjects))
+        if subjects:
+            _subjects_cache = subjects
+            _subjects_cache_at = now
+            return list(subjects)
+    except Exception:
+        logging.exception("Не удалось получить список предметов из Mini App")
+
+    # Резервный вариант: предметы, которые уже есть в базе заданий.
+    fallback = sorted({str(t.get("subject", "")).strip() for t in tasks_db if t.get("subject")})
+    return fallback
+
+
+def get_task_deadline(task):
+    """Нормализует сохранённый дедлайн к aware datetime."""
+    value = task.get("deadline_dt")
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=MSK_TZ)
+    return value.astimezone(MSK_TZ)
+
+
+def task_is_not_past(task, today=None):
+    deadline = get_task_deadline(task)
+    return bool(deadline and deadline.date() >= (today or datetime.now(MSK_TZ).date()))
+
+
+def format_task_line(task):
+    subject = html.escape(str(task.get("subject", "Без предмета")))
+    description = html.escape(str(task.get("task", "")))
+    return f"• <b>{subject}</b> — {description}"
+
+
 def validate_telegram_init_data(init_data: str):
     """Проверяет подлинность Telegram Mini App и ID пользователя."""
 
@@ -594,6 +708,117 @@ async def show_subject_tasks(message: Message, command: CommandObject):
     except Exception as e:
         await message.answer(f"Произошла ошибка: {e}")
 
+@dp.message(lambda message: message.text == MENU_WEEK)
+async def menu_week(message: Message):
+    today = datetime.now(MSK_TZ).date()
+    weekday = today.weekday()  # Пн=0 ... Вс=6
+
+    # Пн–Чт: показываем со следующего дня до пятницы.
+    # Пт–Вс: сразу показываем следующую учебную неделю Пн–Пт.
+    if weekday <= 3:
+        first_day = today + timedelta(days=1)
+        last_day = today + timedelta(days=(4 - weekday))
+        title = "Домашние задания на оставшуюся неделю"
+    else:
+        days_until_next_monday = 7 - weekday
+        first_day = today + timedelta(days=days_until_next_monday)
+        last_day = first_day + timedelta(days=4)
+        title = "Домашние задания на следующую неделю"
+
+    grouped = {}
+    for task in tasks_db:
+        deadline = get_task_deadline(task)
+        if deadline and first_day <= deadline.date() <= last_day:
+            grouped.setdefault(deadline.date(), []).append(task)
+
+    lines = [f"<b>{title}</b>\n"]
+    day_names = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]
+    current = first_day
+    while current <= last_day:
+        lines.append(f"\n<b>{day_names[current.weekday()]}, {current.strftime('%d.%m')}</b>")
+        day_tasks = grouped.get(current, [])
+        if day_tasks:
+            day_tasks.sort(key=lambda t: (str(t.get("subject", "")).casefold(), str(t.get("task", "")).casefold()))
+            lines.extend(format_task_line(task) for task in day_tasks)
+        else:
+            lines.append("На этот день заданий для сдачи нет.")
+        current += timedelta(days=1)
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+
+
+@dp.message(lambda message: message.text == MENU_SUBJECT)
+async def menu_subject(message: Message):
+    subjects = await asyncio.to_thread(fetch_subjects_from_mini_app)
+    if not subjects:
+        await message.answer("Список предметов пока не удалось загрузить. Попробуйте позже.", reply_markup=main_menu_keyboard())
+        return
+
+    global _subject_callback_map
+    user_id = message.from_user.id if message.from_user else 0
+    for i, subject in enumerate(subjects):
+        _subject_callback_map[(user_id, str(i))] = subject
+    rows = []
+    for i, subject in enumerate(subjects):
+        rows.append([InlineKeyboardButton(text=subject[:64], callback_data=f"subject:{i}")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    await message.answer("<b>Выберите предмет:</b>", parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+
+@dp.callback_query(lambda callback: bool(callback.data and callback.data.startswith("subject:")))
+async def show_tasks_for_selected_subject(callback: CallbackQuery):
+    index = callback.data.split(":", 1)[1]
+    user_id = callback.from_user.id if callback.from_user else 0
+    subject = _subject_callback_map.get((user_id, index))
+    if not subject:
+        await callback.answer("Список предметов устарел. Откройте его заново.", show_alert=True)
+        return
+
+    today = datetime.now(MSK_TZ).date()
+    matched = [t for t in tasks_db if str(t.get("subject", "")).strip().casefold() == subject.casefold() and task_is_not_past(t, today)]
+    matched.sort(key=lambda t: get_task_deadline(t) or datetime.max.replace(tzinfo=MSK_TZ))
+
+    if not matched:
+        text = f"По предмету <b>{html.escape(subject)}</b> сейчас нет актуальных заданий."
+    else:
+        lines = [f"<b>Задания по предмету «{html.escape(subject)}»</b>\n"]
+        for task in matched:
+            deadline = get_task_deadline(task)
+            deadline_text = deadline.strftime("%d.%m.%Y") if deadline else "не указан"
+            lines.append(
+                f"<b>Срок сдачи:</b> {deadline_text}\n"
+                f"<b>Задание:</b> {html.escape(str(task.get('task', '')))}\n"
+            )
+        text = "\n".join(lines)
+
+    await callback.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+    await callback.answer()
+
+
+@dp.message(lambda message: message.text == MENU_PRIORITY)
+async def menu_priority(message: Message):
+    today = datetime.now(MSK_TZ).date()
+    grouped = {}
+    for task in tasks_db:
+        deadline = get_task_deadline(task)
+        if deadline and deadline.date() >= today:
+            grouped.setdefault(deadline.date(), []).append(task)
+
+    nearest_dates = sorted(grouped)[:2]
+    if not nearest_dates:
+        await message.answer("Сейчас нет предстоящих заданий для сдачи.", reply_markup=main_menu_keyboard())
+        return
+
+    day_names = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+    lines = ["<b>Ближайшие домашние задания</b>\n"]
+    for day in nearest_dates:
+        lines.append(f"\n<b>{day_names[day.weekday()]}, {day.strftime('%d.%m')}</b>")
+        grouped[day].sort(key=lambda t: str(t.get("subject", "")).casefold())
+        lines.extend(format_task_line(task) for task in grouped[day])
+
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=main_menu_keyboard())
+
+
 @dp.message(Command("add"))
 async def cmd_add(message: Message):
     kb = types.InlineKeyboardMarkup(inline_keyboard=[
@@ -634,7 +859,10 @@ async def cmd_start(message: Message, command: CommandObject):
             await message.answer(f"❌ Произошла ошибка: {e}")
         return
 
-    await message.answer("Привет! Отправь ДЗ текстом с черточками (|) или используй мини-приложение.")
+    await message.answer(
+        "Здравствуйте! Что вас интересует?",
+        reply_markup=main_menu_keyboard()
+    )
 
 
 # --- ОБРАБОТКА ДАННЫХ ИЗ MINI APP (Старый метод на всякий случай) ---
@@ -875,8 +1103,10 @@ async def reminder_checker():
 
 async def set_bot_commands():
     commands = [
+        BotCommand(command="start", description="Главное меню"),
         BotCommand(command="tasks", description="Список предстоящих дедлайнов"),
-        BotCommand(command="subject", description="Задания по конкретному предмету")
+        BotCommand(command="subject", description="Задания по конкретному предмету"),
+        BotCommand(command="add", description="Добавить домашнее задание")
     ]
     await bot.set_my_commands(commands)
 
