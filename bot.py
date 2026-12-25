@@ -5,7 +5,9 @@ import re
 import logging
 import html
 import json
+import base64
 import urllib.request
+import urllib.error
 import urllib.parse
 import time
 import hashlib
@@ -318,6 +320,15 @@ MSK_TZ = timezone(timedelta(hours=3))
 ALLOWED_USERS = [1796699299]
 TASKS_FILE = "tasks.json"
 
+# Постоянное хранилище предметов в GitHub. Токен задаётся только в Render Environment.
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_REPO_OWNER = os.environ.get("GITHUB_REPO_OWNER", "gavrilovmicha-oss").strip()
+GITHUB_REPO_NAME = os.environ.get("GITHUB_REPO_NAME", "he-bot").strip()
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
+GITHUB_SUBJECTS_PATH = os.environ.get("GITHUB_SUBJECTS_PATH", "subjects.json").strip()
+_subjects_lock = threading.RLock()
+_subjects_sha = None
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
@@ -381,33 +392,193 @@ class SubjectOptionsParser(HTMLParser):
             self.in_subject_select = False
 
 
+def github_api_request(method, path, payload=None):
+    """Выполняет запрос к GitHub Contents API. Токен не передаётся клиенту."""
+    if not GITHUB_TOKEN:
+        raise RuntimeError("На Render не задана переменная GITHUB_TOKEN")
+    url = f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/contents/{urllib.parse.quote(path, safe='/')}"
+    if "?" not in url:
+        url += "?ref=" + urllib.parse.quote(GITHUB_BRANCH, safe="")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "HomeworkBot"
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 404:
+            raise RuntimeError(f"Файл {GITHUB_SUBJECTS_PATH} не найден в ветке {GITHUB_BRANCH} репозитория {GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}") from exc
+        raise RuntimeError(f"GitHub API вернул HTTP {exc.code}: {detail[:300]}") from exc
+
+
+def normalize_subjects(items):
+    result = []
+    seen_ids = set()
+    seen_names = set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        subject_id = str(item.get("id", "")).strip()
+        name = " ".join(str(item.get("name", "")).split()).strip()
+        if not subject_id or not name or subject_id in seen_ids or name.casefold() in seen_names:
+            continue
+        result.append({"id": subject_id, "name": name})
+        seen_ids.add(subject_id)
+        seen_names.add(name.casefold())
+    return result
+
+
+def load_subjects_from_github():
+    global _subjects_sha
+    data = github_api_request("GET", GITHUB_SUBJECTS_PATH)
+    try:
+        decoded = base64.b64decode(data.get("content", "")).decode("utf-8-sig")
+        document = json.loads(decoded)
+    except Exception as exc:
+        raise RuntimeError("Не удалось прочитать содержимое subjects.json") from exc
+    subjects = normalize_subjects(document.get("subjects", []))
+    if not subjects:
+        raise RuntimeError("В subjects.json нет ни одного корректного предмета")
+    _subjects_sha = data.get("sha")
+    return subjects
+
+
+def save_subjects_to_github(subjects):
+    global _subjects_sha
+    # Всегда перечитываем SHA непосредственно перед записью, чтобы не затереть внешние изменения.
+    current = github_api_request("GET", GITHUB_SUBJECTS_PATH)
+    document = {"version": 1, "subjects": normalize_subjects(subjects)}
+    encoded = base64.b64encode((json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
+    payload = {
+        "message": "Update subjects list via HomeworkBot",
+        "content": encoded,
+        "sha": current.get("sha"),
+        "branch": GITHUB_BRANCH
+    }
+    result = github_api_request("PUT", GITHUB_SUBJECTS_PATH, payload)
+    _subjects_sha = result.get("content", {}).get("sha")
+
+
 def fetch_subjects_from_mini_app():
-    """Возвращает актуальные названия предметов из HTML Mini App (с кэшем 10 минут)."""
+    """Сначала загружает постоянный список из GitHub; HTML и база — резервные варианты."""
     global _subjects_cache, _subjects_cache_at
     now = time.time()
-    if _subjects_cache and now - _subjects_cache_at < 600:
-        return list(_subjects_cache)
+    if _subjects_cache and now - _subjects_cache_at < 60:
+        return [item["name"] if isinstance(item, dict) else str(item) for item in _subjects_cache]
 
     try:
-        req = urllib.request.Request(
-            MINI_APP_URL,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; HomeworkBot/1.0)"}
-        )
+        with _subjects_lock:
+            subjects = load_subjects_from_github()
+        _subjects_cache = subjects
+        _subjects_cache_at = now
+        return [item["name"] for item in subjects]
+    except Exception:
+        logging.exception("Не удалось получить предметы из GitHub; пробуем резервные источники")
+
+    try:
+        req = urllib.request.Request(MINI_APP_URL, headers={"User-Agent": "Mozilla/5.0 (compatible; HomeworkBot/1.0)"})
         with urllib.request.urlopen(req, timeout=8) as response:
             page = response.read().decode("utf-8", errors="replace")
         parser = SubjectOptionsParser()
         parser.feed(page)
         subjects = list(dict.fromkeys(parser.subjects))
         if subjects:
-            _subjects_cache = subjects
-            _subjects_cache_at = now
-            return list(subjects)
+            return subjects
     except Exception:
         logging.exception("Не удалось получить список предметов из Mini App")
+    return sorted({str(t.get("subject", "")).strip() for t in tasks_db if t.get("subject")})
 
-    # Резервный вариант: предметы, которые уже есть в базе заданий.
-    fallback = sorted({str(t.get("subject", "")).strip() for t in tasks_db if t.get("subject")})
-    return fallback
+
+@app.route('/api/subjects', methods=['GET', 'POST', 'OPTIONS'])
+def api_subjects():
+    """Защищённое API списка предметов: просмотр, добавление, переименование, удаление."""
+    global _subjects_cache, _subjects_cache_at
+    if request.method == 'OPTIONS':
+        return jsonify({"ok": True})
+    user_id = validate_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user_id is None or user_id != ADMIN_ID:
+        return jsonify({"ok": False, "error": "Доступ запрещён. Откройте приложение через Telegram."}), 403
+
+    try:
+        with _subjects_lock:
+            subjects = load_subjects_from_github()
+            if request.method == 'GET':
+                return jsonify({"ok": True, "subjects": subjects})
+
+            data = request.get_json(silent=True) or {}
+            action = str(data.get("action", "")).strip().lower()
+            if action == "add":
+                name = " ".join(str(data.get("name", "")).split()).strip()
+                if not name or len(name) > 100:
+                    return jsonify({"ok": False, "error": "Название должно содержать от 1 до 100 символов."}), 400
+                if any(x["name"].casefold() == name.casefold() for x in subjects):
+                    return jsonify({"ok": False, "error": "Такой предмет уже существует."}), 409
+                used = {x["id"] for x in subjects}
+                index = 1
+                while f"subject_{index:03d}" in used:
+                    index += 1
+                subjects.append({"id": f"subject_{index:03d}", "name": name})
+
+            elif action == "rename":
+                subject_id = str(data.get("id", "")).strip()
+                name = " ".join(str(data.get("name", "")).split()).strip()
+                if not name or len(name) > 100:
+                    return jsonify({"ok": False, "error": "Название должно содержать от 1 до 100 символов."}), 400
+                target = next((x for x in subjects if x["id"] == subject_id), None)
+                if target is None:
+                    return jsonify({"ok": False, "error": "Предмет не найден."}), 404
+                if any(x["id"] != subject_id and x["name"].casefold() == name.casefold() for x in subjects):
+                    return jsonify({"ok": False, "error": "Такой предмет уже существует."}), 409
+                old_name = target["name"]
+                target["name"] = name
+                changed = False
+                for task in tasks_db:
+                    if str(task.get("subject", "")).strip() == old_name:
+                        task["subject"] = name
+                        changed = True
+                if changed and main_loop is not None and main_loop.is_running():
+                    async def update_published_messages():
+                        for task in tasks_db:
+                            if task.get("subject") != name:
+                                continue
+                            message_id = task.get("sent_msg_id")
+                            if not message_id:
+                                continue
+                            formatted = format_homework_text(name, task.get("task", ""), task.get("deadline_str", ""))
+                            try:
+                                await bot.edit_message_text(chat_id=TARGET_CHAT_ID, message_id=message_id, text=formatted, parse_mode=ParseMode.HTML)
+                            except Exception:
+                                try:
+                                    await bot.edit_message_caption(chat_id=TARGET_CHAT_ID, message_id=message_id, caption=formatted, parse_mode=ParseMode.HTML)
+                                except Exception:
+                                    logging.warning("Не удалось обновить опубликованное сообщение %s после переименования предмета", message_id)
+                        await save_tasks()
+                    asyncio.run_coroutine_threadsafe(update_published_messages(), main_loop).result(timeout=45)
+
+            elif action == "delete":
+                subject_id = str(data.get("id", "")).strip()
+                before = len(subjects)
+                subjects = [x for x in subjects if x["id"] != subject_id]
+                if len(subjects) == before:
+                    return jsonify({"ok": False, "error": "Предмет не найден."}), 404
+            else:
+                return jsonify({"ok": False, "error": "Неизвестное действие."}), 400
+
+            save_subjects_to_github(subjects)
+            _subjects_cache = subjects
+            _subjects_cache_at = time.time()
+            return jsonify({"ok": True, "subjects": subjects})
+    except Exception as exc:
+        logging.exception("Ошибка API /api/subjects")
+        return jsonify({"ok": False, "error": str(exc)}), 503
+
 
 
 def get_task_deadline(task):
