@@ -437,6 +437,12 @@ def normalize_subjects(items):
 
 def load_subjects_from_github():
     global _subjects_sha
+    logging.info(
+        "GitHub: запрашиваем %s из %s/%s (ветка %s)",
+        GITHUB_SUBJECTS_PATH, GITHUB_REPO_OWNER, GITHUB_REPO_NAME, GITHUB_BRANCH
+    )
+    if not GITHUB_TOKEN:
+        raise RuntimeError("Переменная GITHUB_TOKEN не задана в окружении Render")
     data = github_api_request("GET", GITHUB_SUBJECTS_PATH)
     try:
         decoded = base64.b64decode(data.get("content", "")).decode("utf-8-sig")
@@ -447,6 +453,7 @@ def load_subjects_from_github():
     if not subjects:
         raise RuntimeError("В subjects.json нет ни одного корректного предмета")
     _subjects_sha = data.get("sha")
+    logging.info("GitHub: subjects.json успешно прочитан; загружено предметов: %d", len(subjects))
     return subjects
 
 
@@ -464,6 +471,7 @@ def save_subjects_to_github(subjects):
     }
     result = github_api_request("PUT", GITHUB_SUBJECTS_PATH, payload)
     _subjects_sha = result.get("content", {}).get("sha")
+    logging.info("GitHub: subjects.json успешно сохранён; предметов: %d", len(document["subjects"]))
 
 
 def fetch_subjects_from_mini_app():
@@ -1284,7 +1292,14 @@ async def set_bot_commands():
 async def main():
     global main_loop
     main_loop = asyncio.get_running_loop()
-    
+
+    # Проверяем постоянное хранилище при старте, не блокируя event loop бота.
+    try:
+        startup_subjects = await asyncio.to_thread(load_subjects_from_github)
+        logging.info("GitHub: проверка при запуске пройдена; subjects.json доступен; предметов: %d", len(startup_subjects))
+    except Exception:
+        logging.exception("GitHub: проверка subjects.json при запуске НЕ пройдена")
+
     await set_bot_commands()
     await restore_tasks_from_telegram()
     asyncio.create_task(reminder_checker())
