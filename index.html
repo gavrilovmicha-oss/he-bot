@@ -220,6 +220,83 @@
             color: var(--hint-color);
         }
 
+
+        .dialog-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: rgba(0, 0, 0, 0.68);
+        }
+
+        .dialog-card {
+            width: 100%;
+            max-width: 360px;
+            padding: 20px;
+            border: 1px solid var(--hint-color);
+            border-radius: 14px;
+            background: var(--bg-color);
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+        }
+
+        .dialog-title {
+            margin: 0 0 10px;
+            font-size: 18px;
+            text-align: left;
+        }
+
+        .dialog-message {
+            margin: 0 0 14px;
+            color: var(--hint-color);
+            font-size: 14px;
+            line-height: 1.45;
+            white-space: pre-line;
+        }
+
+        .dialog-input {
+            width: 100%;
+            margin: 4px 0 16px;
+        }
+
+        .dialog-actions {
+            display: flex;
+            gap: 9px;
+        }
+
+        .dialog-actions button {
+            flex: 1;
+            min-width: 0;
+            padding: 11px 8px;
+            border: 1px solid var(--hint-color);
+            border-radius: 8px;
+            background: var(--secondary-bg-color);
+            color: var(--text-color);
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .dialog-actions .dialog-primary {
+            border-color: var(--button-color);
+            background: var(--button-color);
+            color: var(--button-text-color);
+        }
+
+        .dialog-actions .dialog-danger {
+            border-color: #d9534f;
+            background: #d9534f;
+            color: white;
+        }
+
+        .dialog-error {
+            margin: -8px 0 12px;
+            color: #e05b57;
+            font-size: 13px;
+        }
+
         .hidden { display: none !important; }
     </style>
 </head>
@@ -350,6 +427,23 @@
             </button>
         </section>
 
+    </div>
+
+    <div id="appDialog" class="dialog-overlay hidden" role="dialog"
+        aria-modal="true" aria-labelledby="dialogTitle">
+        <div class="dialog-card">
+            <h3 id="dialogTitle" class="dialog-title"></h3>
+            <p id="dialogMessage" class="dialog-message hidden"></p>
+            <input id="dialogInput" class="dialog-input hidden"
+                type="text" maxlength="100"
+                autocomplete="off" placeholder="Название предмета">
+            <p id="dialogError" class="dialog-error hidden"></p>
+            <div class="dialog-actions">
+                <button type="button" id="dialogCancel">Отмена</button>
+                <button type="button" id="dialogConfirm"
+                    class="dialog-primary">Сохранить</button>
+            </div>
+        </div>
     </div>
 
     <script>
@@ -546,15 +640,111 @@
             renderSubjectOptions();
         }
 
-        async function addSubject() {
-            const name = prompt('Введите название нового предмета:');
-            if (name === null) return;
+        // Собственные диалоги вместо prompt/confirm/alert:
+        // стандартные браузерные окна могут не открываться в Telegram Mini App.
+        function showDialog(options = {}) {
+            const overlay = document.getElementById('appDialog');
+            const title = document.getElementById('dialogTitle');
+            const message = document.getElementById('dialogMessage');
+            const input = document.getElementById('dialogInput');
+            const error = document.getElementById('dialogError');
+            const cancel = document.getElementById('dialogCancel');
+            const confirmButton = document.getElementById('dialogConfirm');
 
-            const cleanName = name.trim();
-            if (!cleanName) {
-                alert('Введите название предмета.');
-                return;
-            }
+            const hasInput = options.input === true;
+            const isNotice = options.notice === true;
+            title.textContent = options.title || 'Подтверждение';
+            message.textContent = options.message || '';
+            message.classList.toggle('hidden', !options.message);
+            input.classList.toggle('hidden', !hasInput);
+            error.classList.add('hidden');
+            error.textContent = '';
+            input.value = options.value || '';
+            input.placeholder = options.placeholder || 'Введите название';
+            cancel.textContent = options.cancelText || 'Отмена';
+            confirmButton.textContent = options.confirmText ||
+                (hasInput ? 'Сохранить' : (isNotice ? 'Понятно' : 'Подтвердить'));
+            confirmButton.classList.toggle('dialog-danger', options.danger === true);
+            cancel.classList.toggle('hidden', isNotice);
+
+            overlay.classList.remove('hidden');
+
+            return new Promise(resolve => {
+                let settled = false;
+
+                const finish = value => {
+                    if (settled) return;
+                    settled = true;
+                    overlay.classList.add('hidden');
+                    confirmButton.classList.remove('dialog-danger');
+                    cleanup();
+                    resolve(value);
+                };
+
+                const onCancel = () => finish(null);
+                const onConfirm = () => {
+                    if (hasInput) {
+                        const value = input.value.trim();
+                        if (!value) {
+                            error.textContent = 'Введите название предмета.';
+                            error.classList.remove('hidden');
+                            input.focus();
+                            return;
+                        }
+                        finish(value);
+                    } else {
+                        finish(true);
+                    }
+                };
+                const onKeyDown = event => {
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        finish(null);
+                    } else if (event.key === 'Enter' && hasInput) {
+                        event.preventDefault();
+                        onConfirm();
+                    }
+                };
+                const onBackdrop = event => {
+                    if (event.target === overlay && !isNotice) finish(null);
+                };
+                const cleanup = () => {
+                    cancel.removeEventListener('click', onCancel);
+                    confirmButton.removeEventListener('click', onConfirm);
+                    input.removeEventListener('keydown', onKeyDown);
+                    overlay.removeEventListener('click', onBackdrop);
+                };
+
+                cancel.addEventListener('click', onCancel);
+                confirmButton.addEventListener('click', onConfirm);
+                input.addEventListener('keydown', onKeyDown);
+                overlay.addEventListener('click', onBackdrop);
+
+                if (hasInput) {
+                    setTimeout(() => input.focus(), 50);
+                } else {
+                    confirmButton.focus();
+                }
+            });
+        }
+
+        function showNotice(message, title = 'Сообщение') {
+            return showDialog({
+                title,
+                message: String(message),
+                notice: true,
+                confirmText: 'Понятно'
+            });
+        }
+
+        async function addSubject() {
+            const name = await showDialog({
+                title: 'Добавить предмет',
+                message: 'Введите название нового предмета.',
+                input: true,
+                confirmText: 'Добавить'
+            });
+            if (name === null) return;
 
             try {
                 const result = await apiRequest('/api/subjects', {
@@ -562,7 +752,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         action: 'add',
-                        name: cleanName
+                        name
                     })
                 });
 
@@ -570,26 +760,25 @@
                 renderSubjectsList();
                 renderSubjectOptions();
 
-                alert('Предмет успешно добавлен.');
+                await showNotice('Предмет успешно добавлен.', 'Готово');
 
             } catch (error) {
-                alert('Не удалось добавить предмет: ' + error.message);
+                await showNotice(
+                    'Не удалось добавить предмет: ' + error.message,
+                    'Ошибка'
+                );
             }
         }
 
         async function renameSubject(item) {
-            const name = prompt(
-                'Введите новое название предмета:',
-                item.name
-            );
-
+            const name = await showDialog({
+                title: 'Переименовать предмет',
+                message: 'Введите новое название предмета.',
+                input: true,
+                value: item.name,
+                confirmText: 'Сохранить'
+            });
             if (name === null) return;
-
-            const cleanName = name.trim();
-            if (!cleanName) {
-                alert('Название не может быть пустым.');
-                return;
-            }
 
             try {
                 const result = await apiRequest('/api/subjects', {
@@ -598,7 +787,7 @@
                     body: JSON.stringify({
                         action: 'rename',
                         id: item.id,
-                        name: cleanName
+                        name
                     })
                 });
 
@@ -606,20 +795,27 @@
                 renderSubjectsList();
                 renderSubjectOptions();
 
-                alert(
-                    'Предмет переименован. Сервер также обновил связанные задания.'
+                await showNotice(
+                    'Предмет переименован. Сервер также обновил связанные задания.',
+                    'Готово'
                 );
 
             } catch (error) {
-                alert('Не удалось переименовать предмет: ' + error.message);
+                await showNotice(
+                    'Не удалось переименовать предмет: ' + error.message,
+                    'Ошибка'
+                );
             }
         }
 
         async function deleteSubject(item) {
-            const confirmed = confirm(
-                'Удалить предмет «' + item.name + '»?\n\n' +
-                'Уже опубликованные задания останутся в Telegram.'
-            );
+            const confirmed = await showDialog({
+                title: 'Удалить предмет?',
+                message: 'Удалить предмет «' + item.name + '»?\\n\\n' +
+                    'Уже опубликованные задания останутся в Telegram.',
+                confirmText: 'Удалить',
+                danger: true
+            });
 
             if (!confirmed) return;
 
@@ -637,10 +833,13 @@
                 renderSubjectsList();
                 renderSubjectOptions();
 
-                alert('Предмет удалён из списка.');
+                await showNotice('Предмет удалён из списка.', 'Готово');
 
             } catch (error) {
-                alert('Не удалось удалить предмет: ' + error.message);
+                await showNotice(
+                    'Не удалось удалить предмет: ' + error.message,
+                    'Ошибка'
+                );
             }
         }
 
@@ -651,9 +850,9 @@
             .addEventListener('click', async () => {
                 try {
                     await reloadSubjects();
-                    alert('Список обновлён.');
+                    showNotice('Список обновлён.');
                 } catch (error) {
-                    alert('Ошибка обновления: ' + error.message);
+                    showNotice('Ошибка обновления: ' + error.message);
                 }
             });
 
@@ -791,14 +990,14 @@
                 'image/png',
                 'image/webp'
             ].includes(file.type)) {
-                alert('Можно загрузить только JPG, PNG или WebP.');
+                showNotice('Можно загрузить только JPG, PNG или WebP.');
                 photoInput.value = '';
                 selectedPhoto = null;
                 return;
             }
 
             if (file.size > MAX_ORIGINAL_SIZE) {
-                alert('Исходная фотография должна быть не больше 20 МБ.');
+                showNotice('Исходная фотография должна быть не больше 20 МБ.');
                 photoInput.value = '';
                 selectedPhoto = null;
                 return;
@@ -823,7 +1022,7 @@
                 selectedPhoto = null;
                 photoInput.value = '';
                 photoPreview.style.display = 'none';
-                alert('❌ ' + error.message);
+                showNotice('❌ ' + error.message);
             }
         });
 
@@ -956,7 +1155,7 @@
                 try {
                     await loadTasks();
                 } catch (error) {
-                    alert('❌ ' + error.message);
+                    showNotice('❌ ' + error.message);
                 }
             });
 
@@ -975,19 +1174,19 @@
             const taskDate = document.getElementById('taskDate').value;
 
             if (!subject) {
-                return alert('Пожалуйста, выберите предмет!');
+                return showNotice('Пожалуйста, выберите предмет!');
             }
 
             if (!taskText) {
-                return alert('Пожалуйста, введите текст задания!');
+                return showNotice('Пожалуйста, введите текст задания!');
             }
 
             if (!taskDate) {
-                return alert('Пожалуйста, выберите дату сдачи!');
+                return showNotice('Пожалуйста, выберите дату сдачи!');
             }
 
             if (!tg.initData) {
-                return alert(
+                return showNotice(
                     'Откройте приложение через Telegram, чтобы отправить задание.'
                 );
             }
@@ -1038,7 +1237,7 @@
                 }
 
                 if (result.ok) {
-                    alert(
+                    showNotice(
                         editingSentMsgId
                             ? '✅ Задание успешно обновлено в Telegram!'
                             : '✅ Задание успешно добавлено в группу!'
@@ -1048,14 +1247,14 @@
                     tasksPanel.classList.add('hidden');
 
                 } else {
-                    alert(
+                    showNotice(
                         '❌ Ошибка: ' +
                         (result.error || 'Неизвестная ошибка')
                     );
                 }
 
             } catch (error) {
-                alert('❌ Ошибка сети: ' + error.message);
+                showNotice('❌ Ошибка сети: ' + error.message);
 
             } finally {
                 submitBtn.disabled = false;
